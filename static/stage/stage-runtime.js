@@ -391,6 +391,16 @@
       return Object.assign({}, sc, { scene, entry, var: r(200 + i) });
     });
   }
+  // 舞台当前段落的情绪（给活气层定尾巴/耳朵的性子）：happy/sad/angry/surprised/neutral
+  function eaFx(t) {
+    try {
+      const ea = emoActAt(t);
+      if (!ea || !ea.a || !ea.a.fx || ea.fe < .2) return 'neutral';
+      const fx = ea.a.fx;
+      for (const k of ['surprised', 'angry', 'sad', 'happy']) if (fx[k]) return k;
+    } catch (e) { }
+    return 'neutral';
+  }
   function recordErr(where, e) {
     DIAG.cbErrors += 1;
     const st = e && e.stack ? String(e.stack).split('\n').slice(0, 3).join(' | ') : '';
@@ -1414,6 +1424,7 @@
       natural: im.updateNaturalMovements,
       physicsEval: im.physics ? im.physics.evaluate : null,
       motionStartRandom: im.motionManager ? im.motionManager.startRandomMotion : null,
+      idleGroup: im.motionManager && im.motionManager.groups ? im.motionManager.groups.idle : undefined,
       pivot: container ? { x: container.pivot.x, y: container.pivot.y } : null,
       containerPos: container ? { x: container.position.x, y: container.position.y } : null,
       containerRot: container ? container.rotation : 0
@@ -1528,13 +1539,13 @@
         // 用桥口型轨（按干声 cue + 包络算的 lastOpen/lastForm，和桌面档同一份）而不是写 0
         try {
           const Lp = global.__nekoMusicLips;
-          if (Lp && Lp.active && typeof Lp.lastOpen === 'number') {
-            const stageMo = Number(fin.ParamMouthOpenY) || 0;
-            if (stageMo < .02 && Lp.lastOpen > .02) {
-              fin.ParamMouthOpenY = Lp.lastOpen;
-              if (typeof Lp.lastForm === 'number' && isFinite(Lp.lastForm)) fin.ParamMouthForm = U.lerp(fin.ParamMouthForm || 0, Lp.lastForm, .7);
-              DIAG.mouthFromLips = (DIAG.mouthFromLips || 0) + 1;
-            }
+          // 2026-11-29：口型轨在跑就以它为准。舞台自己算的嘴是按字的编码哈希出来的（同一个字永远同一个
+          // 大小、和读音无关），口型轨是按干声切出来的 a/i/u/e/o + 声母闭唇 + 长音收尾，才对得上唱的字。
+          // 舞台的值只在口型轨没数据时兜底；表情带来的嘴角（开心微笑）留三成。
+          if (Lp && Lp.active && typeof Lp.lastOpen === 'number' && isFinite(Lp.lastOpen)) {
+            fin.ParamMouthOpenY = Lp.lastOpen;
+            if (typeof Lp.lastForm === 'number' && isFinite(Lp.lastForm)) fin.ParamMouthForm = U.lerp(fin.ParamMouthForm || 0, Lp.lastForm, .7);
+            DIAG.mouthFromLips = (DIAG.mouthFromLips || 0) + 1;
           }
         } catch (e) { }
         // 眼睛领先头部：头往哪边转，眼睛先看过去（头慢跟 0.3 s 的差值）
@@ -1561,17 +1572,26 @@
         // 物理（头发/耳朵/衣服）：SDK 那一步已被舞台关掉（输入是写之前的姿态），这里按最终姿态再算一次
         try {
           const sv0 = S.modelSaved, im0 = S.model.internalModel;
-          if (sv0 && sv0.physicsEval && im0.physics) { sv0.physicsEval.call(im0.physics, c, fdt); DIAG.physicsCalls = (DIAG.physicsCalls || 0) + 1; }
+          // 物理要真的 coreModel：c 在多模型适配后是换算包装（没有 getModel），传进去每帧都抛错，
+          // 头发/耳朵/尾巴/裙子全部定住——2026-11-29 实测 14725 帧里只算成功 4 次
+          const rawCore = (c && c.__raw) || S.model.internalModel.coreModel;
+          if (sv0 && sv0.physicsEval && im0.physics) { sv0.physicsEval.call(im0.physics, rawCore, fdt); DIAG.physicsCalls = (DIAG.physicsCalls || 0) + 1; }
+          // 活气层（为她所听 neko_alive.js）的耳朵抖动 / 尾巴摆动叠在物理输出上；舞台期间它让出全身动作，只要附属件
+          try { if (global.__nekoAliveStage) global.__nekoAliveStage(rawCore, fdt, eaFx(currentT())); } catch (e) { recordErr('alive', e); }
           // 第三十四轮：眼部物理（只由睁眼度驱动的那几组）平时固定在默认值，只有惊讶时放开
           const eyeIds = S._eyePhys || (S._eyePhys = eyePhysicsOutputs(im0));
           const eaS = emoActAt(currentT());
           const surprised = !!(eaS && eaS.a.fx && eaS.a.fx.surprised && eaS.fe > .2);
-          if (!surprised && eyeIds.length) {
+          // 眨眼之后放开 0.6 s：眼珠/高光/睫毛的弹性就是那一下「眨完晃一晃」，平时仍按默认值钉住（不改眼珠大小）
+          const lo = Math.min(Number(fin.ParamEyeLOpen), Number(fin.ParamEyeROpen));
+          if (isFinite(lo) && lo < .7) S._blinkAt = now;
+          const afterBlink = S._blinkAt && now - S._blinkAt < 600;
+          if (!surprised && !afterBlink && eyeIds.length) {
             for (const id of eyeIds) {
-              try { const ix = c.getParameterIndex(id); if (ix >= 0) c.setParameterValueById(id, Number(c.getParameterDefaultValue(ix)) || 0); } catch (e) { }
+              try { const ix = rawCore.getParameterIndex(id); if (ix >= 0) rawCore.setParameterValueById(id, Number(rawCore.getParameterDefaultValue(ix)) || 0); } catch (e) { }
             }
           }
-          DIAG.eyePhysHeld = surprised ? 0 : eyeIds.length;
+          DIAG.eyePhysHeld = (surprised || afterBlink) ? 0 : eyeIds.length;
         } catch (e) { recordErr('physics', e); }
         // 第十二轮：同一帧配对记录（写入时的 S.poseOut 值，与 core.update 入口的渲染值比较）
         DIAG.pairWroteBrow = clampParam(c, 'ParamBrowLY', o.ParamBrowLY);
@@ -1673,6 +1693,17 @@
     try { im.updateNaturalMovements = sv.natural; } catch (e) { }
     try { if (sv.physicsEval) im.physics.evaluate = sv.physicsEval; } catch (e) { }
     try { if (sv.motionStartRandom) im.motionManager.startRandomMotion = sv.motionStartRandom; } catch (e) { }
+    // 退场还原待机动作组并重新起播：进场把 groups.idle 清空了，不还原的话唱完一次以后
+    // 待机动作（耳朵、尾巴、身体的摆动）再也不会播，人物只剩呼吸和视线，显得很死板。
+    try {
+      const mm = im.motionManager;
+      if (mm && mm.groups && sv.idleGroup !== undefined) {
+        mm.groups.idle = sv.idleGroup;
+        if (sv.idleGroup && mm.definitions && mm.definitions[sv.idleGroup] && mm.definitions[sv.idleGroup].length) {
+          mm.startRandomMotion(sv.idleGroup, 1);
+        }
+      }
+    } catch (e) { }
     try {
       m.anchor.set(sv.anchor.x, sv.anchor.y);
       m.scale.set(sv.scale.x, sv.scale.y);

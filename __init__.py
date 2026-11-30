@@ -429,6 +429,12 @@ class MusicSynthPlugin(NekoPluginBase):
                 self.logger.info("[dl] 启动时续下后台任务，守护进程 pid=%s", resume_dl.get("pid"))
         except Exception as exc:  # noqa: BLE001 - 起不来只影响后台下载，不拖垮启动
             self.logger.warning("[dl] 启动时拉起下载守护进程失败：%s", exc)
+        # familiar_policy: 写操作不给使魔（主人 2026-12-01 定）：动态入口、LLM 工具都注册完了，统一打标记
+        try:
+            from .familiar_policy import apply_to_plugin as _fp_apply
+            self._familiar_policy = _fp_apply(self, hide={'ms_ace_status', 'ms_assets', 'ms_base_status', 'ms_feature_status', 'ms_identify', 'ms_setup_status', 'ms_soulx_status'}, show={'ms_state'})
+        except Exception as _fp_e:  # noqa: BLE001 - 规则出错不能挡住插件启动
+            self._familiar_policy = {'error': str(_fp_e)}
         return Ok({"status": "ready", "resumed_training": resumed,
                    "resuming_tracks": len(resume_ids),
                    "downloads_resumed": resume_dl})
@@ -4065,11 +4071,13 @@ class MusicSynthPlugin(NekoPluginBase):
                 #     中文 e/舌尖元音改判中性口型——旧缓存一律重算。
                 # v12 起每个 cue 带音内相位（声母/韵尾），整字一个口型的
                 #     旧轨全部重算。v14：中性元音改判 Z（嘴半张）。
+                # v15（2026-12-01）：包络按附近 ±6 s 的响度归一，主歌轻、副歌响的歌
+                #     主歌不再被当成「没在唱」把嘴压死——旧缓存重算。
                 try:
                     old_v = int(data.get("v") or 0)
                 except (TypeError, ValueError):
                     old_v = 0
-                if old_v < 14:
+                if old_v < 15:
                     data = None
                 elif isinstance(data, dict):
                     kind = str(data.get("stem_kind") or "")
@@ -4325,14 +4333,17 @@ class MusicSynthPlugin(NekoPluginBase):
             # 第四十八轮：编排里读歌词要本地大模型（14B，约 11 GB）——占 GPU，进单线程队列；
             # 用完立刻卸载（以前 keep_alive 30 分钟，唱歌时显存一直被它占着）
             with gpu_sched.gpu_slot("show_llm", logger=self.logger):
-                gpu_sched.make_room("show_llm", logger=None,
-                                    soft_yield=lambda: self._apply_perception_priority_sync(True))
+                room = gpu_sched.make_room("show_llm", logger=None,
+                                           soft_yield=lambda: self._apply_perception_priority_sync(True))
                 try:
                     result = runtime.run_worker(
                         self._show_python(), script, job, cwd=folder, timeout=900,
                         log_path=folder / "show.log")
                 finally:
                     gpu_sched.ollama_unload(logger=self.logger)
+                    # 腾显存时如果把「为她所听」整个停掉了，编排完要拉回来（以前漏了这一步，
+                    # 停掉后一直不恢复，律动没有音乐输入、48765 桥也断了）
+                    gpu_sched.restore(room, logger=self.logger)
                     self._apply_perception_priority_sync(False)
         except Exception as exc:  # noqa: BLE001 - 编排失败不挡唱歌
             return {"ok": False, "track_id": track_id,
@@ -9272,3 +9283,11 @@ class MusicSynthPlugin(NekoPluginBase):
             f.write_text(text, encoding="utf-8")
         except OSError:
             pass
+
+
+# familiar_policy: 写操作不给使魔：主程序扫描元数据时只 import、不跑 startup，静态入口在这里先标好
+try:
+    from .familiar_policy import stamp_class as _fp_stamp
+    _fp_stamp(MusicSynthPlugin, hide={'ms_ace_status', 'ms_assets', 'ms_base_status', 'ms_feature_status', 'ms_identify', 'ms_setup_status', 'ms_soulx_status'}, show={'ms_state'})
+except Exception:  # noqa: BLE001
+    pass

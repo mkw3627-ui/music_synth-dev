@@ -47,7 +47,7 @@ BakExt = ".bak_stage_P3_T3B_20261115"
 MARK_BEGIN = "<!-- NEKO_SOLO_LOADER:BEGIN"
 MARK_END = "<!-- NEKO_SOLO_LOADER:END -->"
 LOADER_TAG = ('<script src="/static/live2d/solo-stage-loader.js'
-              '?v={{ static_asset_version }}-solo-loader102"></script>')
+              '?v={{ static_asset_version }}-solo-loader103"></script>')
 ANCHOR = "/static/live2d/live2d-init.js"
 
 OLD_INDEX_BLOCKS = [

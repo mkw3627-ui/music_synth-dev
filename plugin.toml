@@ -4,7 +4,7 @@ name = "为她而唱"
 description = "全自动变声翻唱模块：采集 AI 正在听的歌 → 按静音/标题切歌 → 分离人声与伴奏 → 用 DDSP-SVC 6.3（RectifiedFlow）把原唱声线转换到目标音色 → 混回伴奏 → 面板出曲、AI 可调用演唱。"
 short_description = "听歌识歌、人声分离、DDSP-SVC 音色转换翻唱，一键出成品并让 AI 唱出来"
 keywords = ["唱歌", "翻唱", "变声", "音色转换", "DDSP-SVC", "人声分离", "SVC", "sing", "cover", "vocal", "voice conversion"]
-version = "0.3.10"
+version = "0.3.11"
 type = "plugin"
 entry = "plugin.plugins.music_synth:MusicSynthPlugin"
 
@@ -20,6 +20,25 @@ enabled = true
 auto_start = true
 timeout = 45
 startup_failure = "warn"
+
+# 插件需要的权限（主程序 neko-plugin check 会和代码比对；用户在隐私页能看到原因）
+[permissions.require."system.network:connect"]
+reason = { zh-CN = "下载歌声模型、依赖和舞台素材（自动测速选最快的源），并连接本机主程序和为她所听。", en = "Download singing models, dependencies and stage assets (fastest source is picked automatically) and talk to the local main app and 为她所听." }
+
+[permissions.require."system.network:listen"]
+reason = { zh-CN = "在本机开一个端口，把口型轨和歌曲发给主窗口的演出舞台。", en = "Open a local port that serves the lip-sync track and song to the stage in the main window." }
+
+[permissions.require."system.process:spawn"]
+reason = { zh-CN = "在独立进程里跑翻唱、原创生成、训练和下载，避免拖慢主程序。", en = "Run covers, song generation, training and downloads in separate processes so the main app stays responsive." }
+
+[permissions.require."system.fs:read"]
+reason = { zh-CN = "读取模型、素材和你导入的声音包。", en = "Read models, assets and the voice packs you import." }
+
+[permissions.require."system.fs:write"]
+reason = { zh-CN = "把模型和生成的歌保存到你选的数据目录（可放在别的盘）。", en = "Save models and generated songs to the data folder you choose (it can be on another drive)." }
+
+[permissions.require."system.env:read"]
+reason = { zh-CN = "读取运行配置，并把显卡和镜像设置传给它启动的子进程。", en = "Read runtime settings and pass GPU and mirror settings to the child processes it starts." }
 
 [plugin.ui]
 enabled = true

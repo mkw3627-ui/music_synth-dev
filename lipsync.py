@@ -1026,17 +1026,45 @@ def read_envelope(path, hop: float = 0.05) -> dict:
         amps.append((acc / count) ** 0.5 * scale)
     if not amps:
         return {"hop": hop, "amp": [], "duration": round(duration, 3)}
-    # 用 95 分位当满幅：整体偏安静的歌也不会张不开嘴；再压一道噪声门。
-    # 减掉 12% 的底噪再取 1.5 次方，嘴不会一直半张着，音节之间才有开合感。
+    return {"hop": hop, "amp": _normalize_envelope(amps, hop), "duration": round(duration, 3)}
+
+
+def _normalize_envelope(amps: list, hop: float) -> list:
+    """原始 RMS → 0..1 张口包络。
+
+    以前全曲只用一个 95 分位当满幅。主歌轻、副歌响的歌（2026-12-01「ほしがふるよる」：
+    主歌 -28 dB、副歌 -17 dB，差 11 dB）主歌整段被算成 0.02~0.2，前端的「没在唱」门
+    （0.06→0.18）把 38% 的字的嘴压死——舞台上看就是嘴张不开。
+
+    现在满幅取「全曲 95 分位」和「附近 ±6 秒的 95 分位」里较小的那个（局部参考最多比全曲
+    低 14 dB，再安静就当真是没唱）：轻唱的段落按它自己的响度张嘴，副歌照旧。
+    门和底噪也跟着局部满幅走；纯伴奏/间奏的分离残留仍然在门下面。
+    """
+    n = len(amps)
     ordered = sorted(amps)
-    top = ordered[min(len(ordered) - 1, int(len(ordered) * 0.95))] or 1e-9
-    gate = top * 0.06
-    floor = top * 0.12
-    span = max(top - floor, 1e-9)
-    gains = [0.0 if a <= gate
-             else round(min(1.0, max(0.0, (a - floor) / span)) ** 1.5, 3)
-             for a in amps]
-    return {"hop": hop, "amp": gains, "duration": round(duration, 3)}
+    top_g = ordered[min(n - 1, int(n * 0.95))] or 1e-9
+    win = max(1, int(round(6.0 / max(hop, 1e-3))))
+    lo_cap = top_g * 0.20                      # 局部参考的下限：全曲满幅的 1/5（≈ -14 dB）
+    step = max(1, win // 4)
+    # 每 1.5 s 算一次局部 95 分位，中间线性插值（几千帧，纯 Python 也够快）
+    anchors = []
+    for c in range(0, n, step):
+        seg = sorted(amps[max(0, c - win):min(n, c + win + 1)])
+        anchors.append((c, seg[min(len(seg) - 1, int(len(seg) * 0.95))]))
+    anchors.append((n - 1, anchors[-1][1]))
+    out = []
+    k = 0
+    for i, a in enumerate(amps):
+        while k + 1 < len(anchors) - 1 and anchors[k + 1][0] <= i:
+            k += 1
+        (c0, v0), (c1, v1) = anchors[k], anchors[min(k + 1, len(anchors) - 1)]
+        loc = v0 if c1 == c0 else v0 + (v1 - v0) * (i - c0) / (c1 - c0)
+        top = min(top_g, max(loc, lo_cap)) or 1e-9
+        gate = top * 0.06
+        floor = top * 0.12
+        span = max(top - floor, 1e-9)
+        out.append(0.0 if a <= gate else round(min(1.0, max(0.0, (a - floor) / span)) ** 1.5, 3))
+    return out
 
 
 def get_or_build_envelope(wav, *, hop: float = 0.05, refresh: bool = False) -> dict:
@@ -1046,7 +1074,8 @@ def get_or_build_envelope(wav, *, hop: float = 0.05, refresh: bool = False) -> d
         st = path.stat()
     except OSError:
         return {"hop": hop, "amp": [], "duration": 0.0}
-    sig = f"{st.st_size}-{int(st.st_mtime)}"
+    # n2：归一算法改成局部满幅（2026-12-01），旧的 .env.json 缓存签名对不上就重算
+    sig = f"{st.st_size}-{int(st.st_mtime)}-n2"
     side = path.with_suffix(".env.json")
     if not refresh:
         try:
@@ -1510,7 +1539,7 @@ def payload_for(wav, lyrics: str, *, lang: str = "", duration: float | None = No
         # v13：曲长之外的行（转写把尾奏/和声又拆成一句）不再塞进排布——
         # 那会把十几个字压进 0.6s，桥上一秒抖十几次。旧缓存整批作废。
         # v14：中性元音 / schwa 从 S 改判 Z（嘴半张），旧缓存口型偏闭，重算。
-        "v": 14,
+        "v": 15,
         "wav": str(wav),
         "duration": round(duration_seen, 3),
         "lang": str(lang or ""),
@@ -1884,7 +1913,7 @@ def build_track_payload(track: dict, *, stem: str = "", duration: float | None =
         # v13：曲长之外的行（转写把尾奏/和声又拆成一句）直接丢掉——以前会被
         #      当成「最后一行」压进 0.6s，十几个字挤在一起，桥一秒抖十几次。
         # v14：中性元音 / schwa 从 S 改判 Z（嘴半张），旧缓存口型偏闭，重算。
-        "v": 14,
+        "v": 15,
         "track_id": str(track.get("id") or ""),
         "song": str(track.get("title") or ""),
         "duration": round(dur, 3),

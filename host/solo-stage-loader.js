@@ -18,7 +18,7 @@
   'use strict';
   if (global.__NEKO_SOLO_STAGE_LOADER__) { return; }
 
-  var STAGE_BUILD = '20261119r69';
+  var STAGE_BUILD = '20261129phys';
   var state = {
     version: 't3b-1',
     active: false,
@@ -236,8 +236,10 @@
     world.insertBefore(cont, front || null);
     if (cv) {
       // 重启后宿主可能处于「请她离开」状态（canvas visibility:hidden）；演出期间强制可见，退出时还原原值
-      cv.style.visibility = 'visible';
-      cv.style.opacity = '1';
+      // 「请她离开」写的是 visibility:hidden !important（还带 opacity:0），普通赋值盖不掉——
+      // 2026-12-01 实测：离开态下开唱，舞台在演、人物整场看不见（看起来像嘴不动）
+      cv.style.setProperty('visibility', 'visible', 'important');
+      cv.style.setProperty('opacity', '1', 'important');
     }
     cont.style.position = 'absolute';
     cont.style.inset = '0';
@@ -246,8 +248,8 @@
     cont.style.width = '100%';
     cont.style.height = '100%';
     cont.style.zIndex = '4';
-    cont.style.visibility = 'visible';
-    cont.style.opacity = '1';
+    cont.style.setProperty('visibility', 'visible', 'important');
+    cont.style.setProperty('opacity', '1', 'important');
     cont.style.transform = 'none';
     cont.style.transition = 'none';
     state.containerMoved = true;
@@ -274,6 +276,8 @@
 
   /* ------------------------------ 退出 ------------------------------ */
   function stopStage(reason) {
+    // 舞台一收（✕ / Esc / 唱完 / 出错）就放开对话；清唱模式（✕ 后歌还在唱）也可以说话
+    try { if (typeof setHold === 'function') setHold(false); } catch (e) { }
     if (!state.active && !starting) { return; }
     startGen += 1;          // 作废正在进行的 startStage，避免收场后又被异步启动拉回来
     starting = false;
@@ -414,8 +418,30 @@
   }
 
   /* ------------------------------ 事件 ------------------------------ */
+  // 用户要求（2026-11-24）：演出前强制把她从「请她离开」请回来，不用问。
+  // 只改离开态，不碰其它：小剧场有现成的 DemoVNSummon 就用它，没有就点主程序自己的「回来」按钮。
+  function summonForStage() {
+    try {
+      var m = global.live2dManager;
+      var cv = document.getElementById('live2d-canvas');
+      var away = !!(m && m._goodbyeClicked) || (cv && getComputedStyle(cv).visibility === 'hidden');
+      if (!away) return false;
+      if (global.DemoVNSummon && typeof global.DemoVNSummon.summon === 'function') {
+        global.DemoVNSummon.summon('solo-stage');
+      } else {
+        var b = document.getElementById('live2d-btn-return');
+        if (b) b.click();
+        else if (typeof global.showLive2d === 'function') global.showLive2d();
+      }
+      state.summoned = (state.summoned || 0) + 1;
+      log('summoned from goodbye for stage');
+      return true;
+    } catch (e) { return false; }
+  }
+
   function onStageEvent(ev) {
     state.events += 1;
+    summonForStage();
     var d = (ev && ev.detail) || {};
     // 退旧舞台只对出问题的那一首：换了一首（show_url 不同）、或同一首重新开唱，都重新尝试新舞台
     if (state.legacy && d.show_url && (d.show_url !== state.legacyUrl || state.legacyEnded)) { state.legacy = false; state.legacyEnded = false; }
@@ -428,8 +454,112 @@
     }
   }
 
+  /* --------------------- 全屏演出期间暂停普通对话 --------------------- */
+  // 用户要求（2026-11-29）：演唱模式（全屏舞台）在演时不能对话；别的程序触发的对话（插件推送、主动搭话、
+  // 提醒）也先停住，演完再说。清唱模式（点 ✕ 关掉舞台、人物留在桌面上唱）不在此列。
+  // 后端：stage_hold 复用「请她离开」的停住 + 存队列语义，释放时把攒下的消息按顺序放出来；
+  // 租约制（每 30 s 续一次、15 分钟兜底过期），窗口崩了也不会把她永久闷住。
+  var hold = global.__nekoStageHoldState || (global.__nekoStageHoldState = { on: false, timer: null });
+  // 没装后端补丁的主程序（市场用户的原版）不认 stage_hold：会回 UNKNOWN_ACTION 并弹「未知操作」。
+  // 看到这条回复就记下「不支持」、以后不再发（前端拦截照常生效），那一条提示也吞掉。
+  function holdUnsupportedReply(text) {
+    try {
+      var msg = JSON.parse(text);
+      if (!msg || msg.type !== 'status') return false;
+      var body = JSON.parse(msg.message);
+      return !!body && body.code === 'UNKNOWN_ACTION' && !!body.details && body.details.action === 'stage_hold';
+    } catch (e) { return false; }
+  }
+  function watchHoldReplies() {
+    try {
+      var sock = global.appState && global.appState.socket;
+      if (!sock || sock.__nekoStageHoldWatch || typeof sock.addEventListener !== 'function') return;
+      sock.__nekoStageHoldWatch = true;
+      sock.addEventListener('message', function (ev) {
+        if (typeof ev.data === 'string' && ev.data.indexOf('stage_hold') >= 0 && holdUnsupportedReply(ev.data)) {
+          global.__nekoStageHoldBackend = false;
+          if (hold.timer) { clearInterval(hold.timer); hold.timer = null; }
+          log('backend has no stage_hold: front-end guard only');
+        }
+      });
+    } catch (e) { }
+    try {
+      var toast = global.showStatusToast;
+      if (typeof toast === 'function' && !toast.__nekoStageHoldMute) {
+        var muted = function (message) {
+          if (typeof message === 'string' && message.indexOf('stage_hold') >= 0) return;
+          return toast.apply(this, arguments);
+        };
+        muted.__nekoStageHoldMute = true;
+        global.showStatusToast = muted;
+      }
+    } catch (e) { }
+  }
+  function holdSend(active) {
+    if (global.__nekoStageHoldBackend === false) return;
+    try {
+      watchHoldReplies();
+      var ws = global.appWebSocket;
+      if (ws && typeof ws.send === 'function') ws.send({ action: 'stage_hold', active: !!active, ttl_s: 120 });
+    } catch (e) { }
+  }
+  function setHold(on) {
+    hold = hold || global.__nekoStageHoldState || (global.__nekoStageHoldState = { on: false, timer: null });
+    on = !!on;
+    if (hold.timer) { clearInterval(hold.timer); hold.timer = null; }
+    if (on) hold.timer = setInterval(function () { holdSend(true); }, 30000);
+    if (on === hold.on) { if (on) holdSend(true); return; }
+    hold.on = on;
+    state.holdOn = on;
+    holdSend(on);
+    log(on ? 'chat hold on' : 'chat hold off');
+  }
+  // 宿主的 status toast 在桌宠窗口里不显示，提示直接画在舞台上（右上角 ✕ 旁边，3 秒消失）
+  var holdTip = null, holdTipTimer = null;
+  function holdToast(kind) {
+    try {
+      if (!holdTip) {
+        holdTip = document.createElement('div');
+        holdTip.id = 'neko-solo-hold-tip';
+        holdTip.style.cssText = 'position:fixed;right:68px;top:22px;padding:7px 14px;border-radius:16px;'
+          + 'font:500 14px/1.4 system-ui,sans-serif;color:#fff;background:rgba(18,18,22,.62);'
+          + 'backdrop-filter:blur(6px);border:1px solid rgba(255,255,255,.18);z-index:2147483000;'
+          + 'pointer-events:none;transition:opacity .25s;opacity:0;';
+        document.body.appendChild(holdTip);
+      }
+      holdTip.textContent = kind === 'voice' ? '她正在台上唱歌，唱完再说话吧' : '她正在台上唱歌，唱完再聊';
+      holdTip.style.opacity = '1';
+      if (holdTipTimer) clearTimeout(holdTipTimer);
+      holdTipTimer = setTimeout(function () { if (holdTip) holdTip.style.opacity = '0'; }, 3000);
+    } catch (e) { }
+  }
+  global.__nekoStageHoldToast = holdToast;
+  // 拦住本窗口的普通文字 / 语音入口（服务端还有一道兜底拒绝）
+  function guardFn(owner, name, kind) {
+    try {
+      var o = owner && owner();
+      if (!o || typeof o[name] !== 'function' || o[name].__nekoStageGuard) return;
+      var orig = o[name];
+      var g = function () {
+        if (hold.on) { holdToast(kind); return kind === 'voice' ? Promise.resolve(false) : false; }
+        return orig.apply(this, arguments);
+      };
+      g.__nekoStageGuard = true;
+      o[name] = g;
+    } catch (e) { }
+  }
+  function installGuards() {
+    guardFn(function () { return global; }, 'startMicCapture', 'voice');
+    guardFn(function () { return global.appAudioCapture; }, 'startMicCapture', 'voice');
+    guardFn(function () { return global; }, 'sendTextPayload', 'text');
+    guardFn(function () { return global.appButtons; }, 'sendTextPayload', 'text');
+  }
+  global.__nekoStageHold = function () { return hold.on; };
+
   global.addEventListener('neko-solo-stage', onStageEvent);
+  global.addEventListener('neko-solo-stage', function () { installGuards(); setHold(true); });
   global.addEventListener('neko-solo-stage-end', function () {
+    setHold(false);
     if (state.legacy) { state.legacyEnded = true; return; }
     stopStage('bridge-end');
   });
