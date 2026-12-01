@@ -1386,6 +1386,70 @@ def _line_segments(count: int, start: float, end: float,
     return [(round(a, 3), round(b, 3)) for a, b in segs]
 
 
+def _voiced_ratio(amp: list, hop: float, a: float, b: float, thr: float) -> float:
+    i0, i1 = max(0, int(a / hop)), min(len(amp), int(b / hop) + 1)
+    if i1 <= i0:
+        return 0.0
+    return sum(1 for i in range(i0, i1) if amp[i] >= thr) / (i1 - i0)
+
+
+def realign_silent_lines(cues: list[list], env: dict | None, *, thr: float = 0.12,
+                         bad_ratio: float = 0.40, max_back: float = 4.0,
+                         max_ahead: float = 1.5) -> list[list]:
+    """把整行落在干声静音里的歌词挪到旁边真正在唱的那段上。
+
+    识别出的行首时间偶尔整行晚 1~3 秒（2026-12-01「ほしがふるよる」：6 行、
+    约 60 个字压在人声完全安静的地方，真正的演唱在前面），舞台按包络判定
+    「没在唱」，整句闭着嘴。这里逐行检查：一行里有声的帧不到 ``bad_ratio``，
+    就在「上一行结束 ~ 下一行开始」之间找有声帧最多的位置，整行平移过去
+    （行内相对时间不变，不压缩、不越界到邻行）。识别的行首几乎总是偏晚，
+    所以往前最多挪 ``max_back`` 秒、往后只挪 ``max_ahead`` 秒——往后挪得远
+    容易抢到下一行的演唱。找不到明显更好的位置就不动。
+    """
+    amp = list((env or {}).get("amp") or [])
+    hop = float((env or {}).get("hop") or 0.0)
+    if not cues or not amp or hop <= 0:
+        return cues
+    lines: list[list[list]] = []
+    current: list[list] = []
+    for cue in cues:
+        current.append(cue)
+        if len(cue) > 4 and cue[4] == 1:
+            lines.append(current)
+            current = []
+    if current:
+        lines.append(current)
+    out: list[list] = []
+    prev_end = 0.0
+    for index, line in enumerate(lines):
+        start, end = float(line[0][2]), float(line[-1][3])
+        span = max(end - start, hop)
+        ratio = _voiced_ratio(amp, hop, start, end, thr)
+        shift = 0.0
+        if ratio < bad_ratio:
+            next_start = float(lines[index + 1][0][2]) if index + 1 < len(lines) else len(amp) * hop
+            lo = max(prev_end, start - max_back)
+            hi = min(next_start - span, start + max_ahead)
+            best, best_ratio = 0.0, ratio
+            at = lo
+            while at <= hi + 1e-9:
+                score = _voiced_ratio(amp, hop, at, at + span, thr)
+                # 同分取挪得少的；必须明显比原位置好才挪
+                if score > best_ratio + 1e-9 or (abs(score - best_ratio) < 1e-9 and abs(at - start) < abs(best)):
+                    best, best_ratio = at - start, score
+                at += hop
+            if best_ratio >= max(ratio + 0.25, bad_ratio):
+                shift = best
+        for cue in line:
+            row = list(cue)
+            if shift:
+                row[2] = round(float(row[2]) + shift, 3)
+                row[3] = round(float(row[3]) + shift, 3)
+            out.append(row)
+        prev_end = float(out[-1][3])
+    return out
+
+
 def build_timed_cues(lines, duration: float, *, onsets=None,
                      env=None) -> list[list]:
     """``[{"at_s": 12.0, "text": "…"}]`` → cues using the real line timestamps.
@@ -1868,6 +1932,9 @@ def build_track_payload(track: dict, *, stem: str = "", duration: float | None =
     cues = build_timed_cues(timed, dur,
                             onsets=vocal_syllable_onsets(env) if env.get("amp") else None,
                             env=env if env.get("amp") else None)
+    # v16：整行落在人声静音里的（识别时间晚了一两秒）挪到真正在唱的地方
+    if env.get("amp"):
+        cues = realign_silent_lines(cues, env)
     if cues and lrc_source.startswith("perception"):
         source = "perception_timed"
     elif cues and lrc_source:
@@ -1913,7 +1980,9 @@ def build_track_payload(track: dict, *, stem: str = "", duration: float | None =
         # v13：曲长之外的行（转写把尾奏/和声又拆成一句）直接丢掉——以前会被
         #      当成「最后一行」压进 0.6s，十几个字挤在一起，桥一秒抖十几次。
         # v14：中性元音 / schwa 从 S 改判 Z（嘴半张），旧缓存口型偏闭，重算。
-        "v": 15,
+        # v15：包络按附近 ±6 s 的响度归一（主歌轻的歌不再张不开嘴）。
+        # v16：整行落在人声静音里的行挪到旁边真在唱的那段（realign_silent_lines）。
+        "v": 16,
         "track_id": str(track.get("id") or ""),
         "song": str(track.get("title") or ""),
         "duration": round(dur, 3),

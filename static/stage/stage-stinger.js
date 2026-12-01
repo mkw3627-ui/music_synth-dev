@@ -59,8 +59,11 @@
       const art = global.__NEKO_ART;
       const kind = art ? art.stingerFor(s.id, n) : order[n % order.length];
       // 第四十九轮：进/出都加长一点（以前 0.3 s 内只画了一两帧就过去，看起来「切一半」）
-      const inDur = U.clamp(beat * (kind === 'shutter' || kind === 'glitch' ? .9 : 1.2), .45, .75);
-      const outDur = U.clamp(inDur * 1.25, .55, .9);
+      // 2026-12-02：进场、出场都按整拍算——全遮住正好在段落起点（拍点），揭开正好落在后面的拍点上，
+      // 以前固定 0.45~0.9 s，揭开常常拖过拍子才结束。
+      const inBeats = beat >= .45 ? 1 : 2;
+      const inDur = beat * inBeats;
+      const outDur = beat * (beat >= .45 ? 1 : 2) - HOLD;
       out.push({ t: s.t0, kind, inDur, outDur, cols, v: h((seed >>> 0) * .001 + i * 3.3) });
       lastT = s.t0; n++;
     }
@@ -68,8 +71,9 @@
   }
 
   // 覆盖度 0..1：进 → 1（在 t 时刻）→ 出
+  const HOLD = .12;   // 全遮住保持 0.12 s（算在出场那一拍里）
   function phaseAt(tr, t) {
-    const hold = .12;   // 全遮住保持 0.12 s
+    const hold = HOLD;
     if (t < tr.t - tr.inDur || t > tr.t + hold + tr.outDur) return null;
     if (t <= tr.t) return { dir: 'in', k: U.easeInOut(U.clamp((t - (tr.t - tr.inDur)) / tr.inDur)) };
     if (t <= tr.t + hold) return { dir: 'in', k: 1 };

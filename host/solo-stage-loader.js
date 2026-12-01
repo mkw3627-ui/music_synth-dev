@@ -18,7 +18,7 @@
   'use strict';
   if (global.__NEKO_SOLO_STAGE_LOADER__) { return; }
 
-  var STAGE_BUILD = '20261129phys';
+  var STAGE_BUILD = '20261202snap';
   var state = {
     version: 't3b-1',
     active: false,

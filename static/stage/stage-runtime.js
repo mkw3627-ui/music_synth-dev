@@ -463,6 +463,13 @@
     const best = Math.abs(a - t) < Math.abs(b2 - t) ? a : b2;
     return Math.abs(best - t) < 2.5 ? best : t;
   }
+  // 吸到 maxDist 秒内最近的小节线（没有拍点表或太远就不动）
+  function snapBeatNear(t, maxDist) {
+    const D = S.downbeats; if (!D || !D.length) return t;
+    let best = t, bd = maxDist;
+    for (const x of D) { const d = Math.abs(x - t); if (d < bd) { bd = d; best = x; } if (x > t + maxDist) break; }
+    return best;
+  }
   // 拍内相位：0 在拍点，用来做「卡拍推进」——每拍开头快、拍尾慢
   // 返回「已经走过的拍数」，拍内用 ease-out（拍点上起步快、拍尾停稳），整体单调递增
   function beatEase(t) {
@@ -938,15 +945,41 @@
     return ps.length >= 2 ? { file: 'synth:' + cat, ps, auto: true, synth: true } : null;
   }
   // 写入时叠加表情层：w 为 0..1；Add 加 Value·w，Multiply 按 1→Value 插值，Overwrite 当前值→Value 插值
+  // 开关类参数：量程不超过 0..1 / -1..1，表情的目标正好顶到端点（画师用来整块显示/隐藏一张图层）
+  const TOGGLE_CACHE = new WeakMap();
+  function isToggleParam(c, idx, target) {
+    let m = TOGGLE_CACHE.get(c); if (!m) { m = new Map(); TOGGLE_CACHE.set(c, m); }
+    const key = idx + ':' + target;
+    if (m.has(key)) return m.get(key);
+    let out = false;
+    try {
+      const raw = c.__raw || c;
+      const lo = Number(raw.getParameterMinimumValue ? raw.getParameterMinimumValue(idx) : NaN);
+      const hi = Number(raw.getParameterMaximumValue ? raw.getParameterMaximumValue(idx) : NaN);
+      if (isFinite(lo) && isFinite(hi) && hi - lo <= 2.001 && Math.abs(target) >= .99
+        && (Math.abs(target - hi) < .02 || Math.abs(target - lo) < .02)) out = true;
+    } catch (e) { }
+    m.set(key, out);
+    return out;
+  }
   function applyFx(c, fx, w, seed) {
     if (!fx || !(w > 0.001)) return;
     for (const cat in fx) {
       const list = FX_LIB.cats[cat]; if (!list || !list.length) continue;
       const ex = list[Math.floor(U.h01(seed * 1.37 + cat.length) * list.length) % list.length];
-      const k = U.clamp(fx[cat] * w, 0, 1);
+      const k0 = U.clamp(fx[cat] * w, 0, 1);
+      // 2026-12-02 用户要求：爱心眼、星星眼、泪滴、红晕这类「开关」部件不能半透明——
+      // 画师用参数 0/1 控制整块图层的显示，按淡入权重写就会出现半透明的爱心。
+      // 开关类参数（目标在量程端点、且量程只有 0..1 / -1..1 这种）一过半就整块打开，不过半就不写；
+      // 眉毛、脸颊这类连续表情仍然按权重平滑。
+      const snap = k0 >= .5 ? 1 : 0;
       for (const p of ex.ps) {
         try {
-          if (c.getParameterIndex(p.id) < 0) continue;
+          const idx = c.getParameterIndex(p.id);
+          if (idx < 0) continue;
+          let k = k0;
+          if (p.b !== 'Multiply' && isToggleParam(c, idx, p.v)) k = snap;
+          if (!(k > 0)) continue;
           const cur = Number(c.getParameterValueById(p.id)) || 0;
           const v = p.b === 'Multiply' ? cur * (1 + (p.v - 1) * k) : p.b === 'Overwrite' ? cur + (p.v - cur) * k : cur + p.v * k;
           c.setParameterValueById(p.id, clampParam(c, p.id, v));
@@ -1858,12 +1891,41 @@
     }
     return { pts: new Float32Array(pts) };
   }
-  // 给定镜头，人物在屏幕上的占用格（48x27）：与 placeModel 同一套换算（缩放 sf*H，锚点 cx*W, (headY-.049*sf)*H）
+  // 2026-12-02：按人物自己的身高编排。镜头表（SHOT 的 sf / headY）是按一个参考模型调的：
+  // 画布顶到头顶留 4.9%、头顶到脚底占画布 84%。别的模型画布留白、比例都不一样（Q 版、只到膝盖、
+  // 头顶留了一大块空），直接按画布高度缩放就会头被切掉或人缩成一小团。这里量出人物外框，
+  // 把「人物高度」缩放成参考模型的人物高度，头顶对到 headY、身体中线对到 cx。
+  const FIG_REF = { top: .049, h: .84 };
+  function figureBox() {
+    if (S._figBox !== undefined) return S._figBox;
+    if (!S._sil) { try { S._sil = measureSilhouette(); } catch (e) { S._sil = null; } }
+    const P = S._sil && S._sil.pts;
+    if (!P || P.length < 40) return (S._figBox = null);
+    const ys = [], xs = [];
+    for (let i = 0; i < P.length; i += 2) { xs.push(P[i]); ys.push(P[i + 1]); }
+    ys.sort((a, b) => a - b); xs.sort((a, b) => a - b);
+    // 0.3% / 99.7% 分位：发梢、飘带上的零星顶点不算进身高
+    const q = (arr, f) => arr[Math.min(arr.length - 1, Math.max(0, Math.round(f * (arr.length - 1))))];
+    const top = q(ys, .003), bottom = q(ys, .997), h = bottom - top;
+    if (!(h > .05)) return (S._figBox = null);
+    const k = U.clamp(FIG_REF.h / h, .6, 1.8);
+    S._figBox = { top, bottom, h, cx: (q(xs, .02) + q(xs, .98)) / 2, k };
+    DIAG.figBox = { top: +top.toFixed(3), bottom: +bottom.toFixed(3), cx: +S._figBox.cx.toFixed(3), k: +k.toFixed(3) };
+    return S._figBox;
+  }
+  // 镜头 → 模型的缩放和锚点（锚点 = 画布顶边中点）。量不到外框时退回原来的换算。
+  function camToModel(cam) {
+    const H = S.H, W = S.W, fb = figureBox();
+    if (!fb) return { sc: cam.sf * H, ax: cam.cx * W, ay: (cam.headY - FIG_REF.top * cam.sf) * H };
+    const sc = cam.sf * H * fb.k;
+    return { sc, ax: cam.cx * W - fb.cx * sc, ay: cam.headY * H - fb.top * sc };
+  }
+  // 给定镜头，人物在屏幕上的占用格（48x27）：与 placeModel 同一套换算（camToModel）
   function occAtCam(cam) {
     const sil = S._sil;
     if (!sil || !S.W) return null;
     const W = S.W, H = S.H, GW = 48, GH = 27, g = new Uint8Array(GW * GH);
-    const sc = cam.sf * H, ax = cam.cx * W, ay = (cam.headY - .049 * cam.sf) * H;
+    const { sc, ax, ay } = camToModel(cam);
     const P = sil.pts;
     for (let i = 0; i < P.length; i += 2) {
       const x = ax + P[i] * sc, y = ay + P[i + 1] * sc;
@@ -1926,8 +1988,9 @@
     const W = S.W, H = S.H;
     const im = m.internalModel;
     const oh = im.originalHeight || m.height / (m.scale.y || 1);
-    m.scale.set(cam.sf * H / oh);
-    m.position.set(cam.cx * W + cam.hx, (cam.headY - .049 * cam.sf) * H + cam.hy);
+    const g = camToModel(cam);
+    m.scale.set(g.sc / oh);
+    m.position.set(g.ax + cam.hx, g.ay + cam.hy);
     if (S.container) {
       S.container.pivot.set(W / 2, H / 2);
       S.container.position.set(W / 2, H / 2);
@@ -2262,6 +2325,7 @@
   function start(opts) {
     opts = opts || {};
     stop();
+    S._sil = null; S._figBox = undefined;   // 换模型 / 换歌重新量人物外框
     S.show = opts.show;
     // 歌名：加载器传进来的（播放器标题），没有就用编排主题「「歌名」唱的是…」里的歌名
     S.title = String(opts.title || '');
@@ -2312,6 +2376,13 @@
       try { S.accPlan = global.NekoStageDirector.accentPlan(show, S.runSeed); } catch (e) { recordErr('accent-plan', e); S.accPlan = null; }
     }
     S.stingers = global.NekoStageStinger ? global.NekoStageStinger.plan(show, S.seed || 0) : [];
+    // 2026-12-02：段落起点（编排里有的离小节线差半拍到一拍多）先吸到最近的小节线，
+    // 全屏转场全遮住的那一刻、背景换场的起点都落在重拍上
+    for (const st of S.stingers) st.t = snapBeatNear(st.t, .8);
+    for (let i = 1; i < S.scenes.length; i++) {
+      const t0 = snapBeatNear(S.scenes[i].t0, .8);
+      if (t0 > S.scenes[i - 1].t0 + 1 && t0 < S.scenes[i].t1 - 1) { S.scenes[i].t0 = t0; S.scenes[i - 1].t1 = t0; }
+    }
     // 第四十九轮：全屏转场和背景切换对齐——转场全遮住的那一刻正好换背景（不再遮一半时背景还在慢慢转，露出「切一半」）。
     // 离转场 1.5 s 内的场景边界吸到转场时刻，并标记 stingerCut（被遮住时直接换，不做背景自己的过渡）
     for (const st of S.stingers) {

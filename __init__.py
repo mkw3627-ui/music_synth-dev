@@ -4077,7 +4077,7 @@ class MusicSynthPlugin(NekoPluginBase):
                     old_v = int(data.get("v") or 0)
                 except (TypeError, ValueError):
                     old_v = 0
-                if old_v < 15:
+                if old_v < 16:
                     data = None
                 elif isinstance(data, dict):
                     kind = str(data.get("stem_kind") or "")

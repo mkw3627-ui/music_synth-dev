@@ -171,7 +171,9 @@
       cx: 1 - cam.cx, dens: sc.density || 1, v: v.sceneVar
     };
     // 第三十九轮：转场时长至少 1.4 s；遮罩边缘羽化（canvas blur）；转场期间旧背景慢慢推远、新背景从放大推回原位（运镜式过渡）
-    const tdur = Math.max(1.4, Math.min(2.4, bar));
+    // 2026-12-02：转场要在拍子上收尾——以前固定 1.4~2.4 s，常常拍子过去了才铺满。
+    // 现在取段落起点之后第一个落在 1.2~2.6 s 之间的小节线（没有就用拍点）作为收尾。
+    const tdur = transitionDur(show, sc.t0, bar);
     const prog = U.clamp((t - sc.t0) / tdur);
     if (prog < 1 && i > 0 && prev.scene !== sc.scene && !sc.stingerCut) {
       const Pp = Object.assign({}, P, { dens: prev.density || 1, v: v.prevSceneVar });
@@ -238,6 +240,30 @@
     const blur = U.lerp(i > 0 ? pb : sc.blur, sc.blur, U.easeInOut(k));
     const lum = sc.lum * (1 + .12 * v.pulse * v.intensity);
     return { scene: sc.scene, entry: sc.entry, density: sc.density || 1, blur, lum, section: sc.section };
+  }
+
+  // 背景转场时长：让遮罩正好在一个小节线（没有就是拍点）上铺满
+  function transitionDur(show, t0, bar) {
+    const m = (show && show.music) || {};
+    const cache = transitionDur._c || (transitionDur._c = new Map());
+    const hit = cache.get(t0);
+    if (hit && hit.show === show) return hit.d;
+    const pick = (list) => {
+      for (const x of list || []) {
+        const dt = x - t0;
+        if (dt >= 1.2 && dt <= 2.6) return dt;
+        if (dt > 2.6) break;
+      }
+      return 0;
+    };
+    let d = pick(m.downbeats) || pick(m.beats);
+    if (!d) {
+      const beat = 60 / (m.bpm || 100);
+      d = Math.max(2, Math.round(1.6 / beat)) * beat;
+    }
+    d = U.clamp(d, 1.2, 2.6) || Math.max(1.4, Math.min(2.4, bar));
+    cache.set(t0, { show, d });
+    return d;
   }
 
   /* ------------------------------ 前景光效 ------------------------------ */
